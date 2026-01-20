@@ -33,7 +33,8 @@ import {
   X,
   Zap,
   Activity,
-  Brain
+  Brain,
+  Send
 } from 'lucide-react';
 
 const InterviewRoom: React.FC = () => {
@@ -57,7 +58,7 @@ const InterviewRoom: React.FC = () => {
   const [callStatus, setCallStatus] = useState<'connecting' | 'connected' | 'ended'>('connecting');
   const [callDuration, setCallDuration] = useState(0);
   const [isFullscreen, setIsFullscreen] = useState(false);
-  
+
   // Real-time transcription state
   const [realtimeTranscript, setRealtimeTranscript] = useState<string>('');
   const [isTranscribing, setIsTranscribing] = useState(false);
@@ -67,6 +68,15 @@ const InterviewRoom: React.FC = () => {
   const [currentCaption, setCurrentCaption] = useState<string>('');
   const [showCaptions, setShowCaptions] = useState(true);
   const [showTranscriptPanel, setShowTranscriptPanel] = useState(false);
+
+  // Chat state
+  const [chatMessages, setChatMessages] = useState<{ sender: string, text: string, time: string, isMe: boolean }[]>([]);
+  const [showChatPanel, setShowChatPanel] = useState(false);
+  const [newMessage, setNewMessage] = useState('');
+  const [unreadCount, setUnreadCount] = useState(0);
+
+  // Interim transcript for immediate feedback
+  const [interimTranscriptState, setInterimTranscriptState] = useState('');
 
   const localVideoRef = useRef<HTMLVideoElement>(null);
   const remoteVideoRef = useRef<HTMLVideoElement>(null);
@@ -81,8 +91,10 @@ const InterviewRoom: React.FC = () => {
   const localStreamRef = useRef<MediaStream | null>(null);
   const appointmentRef = useRef<Appointment | null>(null);
   const recognitionRestartTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const transcriptChunkQueueRef = useRef<{text: string, speaker: string}[]>([]);
+  const transcriptChunkQueueRef = useRef<{ text: string, speaker: string }[]>([]);
   const isProcessingChunkRef = useRef(false);
+  const transcriptionStreamRef = useRef<MediaStream | null>(null);
+  const chatBottomRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     isTranscribingRef.current = isTranscribing;
@@ -156,14 +168,14 @@ const InterviewRoom: React.FC = () => {
       ]);
 
       const apptData = appointmentRes.data;
-      
+
       // Set both state and ref immediately
       setAppointment(apptData);
       appointmentRef.current = apptData;
-      console.log('✅ Appointment loaded:', { 
-        id: apptData.id, 
-        doctor_id: apptData.doctor_id, 
-        patient_id: apptData.patient_id 
+      console.log('✅ Appointment loaded:', {
+        id: apptData.id,
+        doctor_id: apptData.doctor_id,
+        patient_id: apptData.patient_id
       });
 
       if (consentRes?.data) {
@@ -192,22 +204,28 @@ const InterviewRoom: React.FC = () => {
       console.log('Requesting media access...');
       const stream = await navigator.mediaDevices.getUserMedia({
         video: true,
-        audio: true,
+        audio: {
+          echoCancellation: false,
+          noiseSuppression: false,
+          autoGainControl: false,
+          channelCount: 1,
+          sampleRate: 44100
+        },
       });
       console.log('Media access granted, tracks:', stream.getTracks().map(t => t.kind));
-      
+
       // Store in both ref and state
       localStreamRef.current = stream;
       setLocalStream(stream);
-      
+
       // Set video element directly
       if (localVideoRef.current) {
         localVideoRef.current.srcObject = stream;
         console.log('Local video element set');
       }
-      
+
       setCallStatus('connecting');
-      
+
       // Connect WebSocket after media is ready
       if (apptData?.room_id) {
         connectWebSocket(apptData.room_id);
@@ -232,6 +250,14 @@ const InterviewRoom: React.FC = () => {
     const wsUrl = `${protocol}//${window.location.hostname}:8000/api/ws/signaling/${roomId}?token=${token}`;
 
     console.log('Connecting WebSocket...', { roomId, user: user?.id, role: user?.role });
+
+    // Preventive cleanup: Close existing connection if any to prevent duplicates
+    if (wsRef.current) {
+      console.log('⚠️ Closing existing active WebSocket before reconnecting');
+      wsRef.current.close();
+      wsRef.current = null;
+    }
+
     const ws = new WebSocket(wsUrl);
     wsRef.current = ws;
 
@@ -240,24 +266,24 @@ const InterviewRoom: React.FC = () => {
       console.log('Sending ready message with user_id:', user?.id);
       ws.send(JSON.stringify({ type: 'ready', user_id: user?.id }));
     };
-    
+
     ws.onmessage = async (event) => {
       try {
         const data = JSON.parse(event.data);
         console.log('📨 Received signaling message:', data.type, data);
         await handleSignalingMessage(data);
       } catch (error) {
-         console.error('❌ Failed to handle signaling message:', error, event.data);
+        console.error('❌ Failed to handle signaling message:', error, event.data);
       }
     };
-    
+
     ws.onerror = (err) => console.error('❌ WebSocket error:', err);
     ws.onclose = () => console.log('🔌 WebSocket closed');
   };
 
   const handleSignalingMessage = async (data: any) => {
     console.log('🔄 Handling signaling message:', data.type);
-    
+
     switch (data.type) {
       case 'room-info':
         console.log('🏠 Room info received:', {
@@ -273,7 +299,7 @@ const InterviewRoom: React.FC = () => {
           console.log('⏳ Waiting for other participant...');
         }
         break;
-        
+
       case 'user-joined':
         console.log('👤 User joined:', data.user_id, 'My ID:', user?.id);
         if (data.user_id !== user?.id) {
@@ -288,42 +314,42 @@ const InterviewRoom: React.FC = () => {
           console.log('ℹ️ Ignoring self-join message');
         }
         break;
-        
+
       case 'offer':
         console.log('📩 Received offer from:', data.from_id);
         await handleOffer(data);
         break;
-        
+
       case 'answer':
         console.log('✉️ Received answer from:', data.from_id);
         await handleAnswer(data);
         break;
-        
+
       case 'ice-candidate':
         console.log('🧊 Received ICE candidate');
         await handleIceCandidate(data);
         break;
-        
+
       case 'consent-requested':
         console.log('📋 Consent requested');
         if (user?.role === 'patient') setShowConsentModal(true);
         break;
-        
+
       case 'consent-response':
         console.log('✅ Consent response:', data.granted);
         if (data.granted) await loadConsentStatus();
         break;
-        
+
       case 'recording-started':
         console.log('🔴 Recording started');
         setIsRecording(true);
         break;
-        
+
       case 'recording-stopped':
         console.log('⏹️ Recording stopped');
         setIsRecording(false);
         break;
-        
+
       case 'user-left':
         console.log('👋 User left:', data.user_id);
         // Reset connection state when remote user leaves
@@ -336,11 +362,54 @@ const InterviewRoom: React.FC = () => {
           }
         }
         break;
-        
+
+      case 'chat':
+        console.log('💬 Chat message received:', data.message);
+        setChatMessages(prev => [...prev, {
+          sender: data.from_role === 'doctor' ? 'Doctor' : 'Patient',
+          text: data.message,
+          time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+          isMe: false
+        }]);
+        if (!showChatPanel) {
+          setUnreadCount(prev => prev + 1);
+        }
+        break;
+
       default:
         console.log('❓ Unknown message type:', data.type);
     }
   };
+
+  const sendChatMessage = (e?: React.FormEvent) => {
+    e?.preventDefault();
+    if (!newMessage.trim() || !wsRef.current) return;
+
+    const message = {
+      type: 'chat',
+      message: newMessage.trim()
+    };
+
+    wsRef.current.send(JSON.stringify(message));
+
+    setChatMessages(prev => [...prev, {
+      sender: 'You',
+      text: newMessage.trim(),
+      time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+      isMe: true
+    }]);
+
+    setNewMessage('');
+  };
+
+  useEffect(() => {
+    if (showChatPanel) {
+      setUnreadCount(0);
+      setTimeout(() => {
+        chatBottomRef.current?.scrollIntoView({ behavior: 'smooth' });
+      }, 100);
+    }
+  }, [showChatPanel, chatMessages]);
 
   const createPeerConnection = () => {
     // Close existing connection if any
@@ -419,25 +488,25 @@ const InterviewRoom: React.FC = () => {
     try {
       console.log('🎯 Creating offer...');
       const remoteUserId = getRemoteUserId();
-      
+
       if (!remoteUserId) {
         console.error('❌ Cannot create offer - no remote user ID available');
         return;
       }
-      
+
       console.log('Current state:', {
         hasLocalStream: !!localStreamRef.current,
         localStreamTracks: localStreamRef.current?.getTracks().length,
         hasExistingPC: !!pcRef.current,
         remoteUserId
       });
-      
+
       const pc = createPeerConnection();
       console.log('✅ Peer connection created');
-      
+
       const offer = await pc.createOffer();
       console.log('✅ Offer created:', offer.type);
-      
+
       await pc.setLocalDescription(offer);
       console.log('✅ Local description set');
 
@@ -466,16 +535,16 @@ const InterviewRoom: React.FC = () => {
         localStreamTracks: localStreamRef.current?.getTracks().length,
         hasExistingPC: !!pcRef.current
       });
-      
+
       const pc = createPeerConnection();
       console.log('✅ Peer connection created for answer');
-      
+
       await pc.setRemoteDescription(new RTCSessionDescription(data.offer));
       console.log('✅ Remote description set');
-      
+
       const answer = await pc.createAnswer();
       console.log('✅ Answer created:', answer.type);
-      
+
       await pc.setLocalDescription(answer);
       console.log('✅ Local description set with answer');
 
@@ -499,7 +568,7 @@ const InterviewRoom: React.FC = () => {
     try {
       console.log('🎯 Handling answer from:', data.from_id);
       console.log('Answer details:', data.answer?.type);
-      
+
       if (pcRef.current) {
         console.log('Current PC state:', pcRef.current.signalingState);
         await pcRef.current.setRemoteDescription(new RTCSessionDescription(data.answer));
@@ -583,7 +652,7 @@ const InterviewRoom: React.FC = () => {
       if (!consent) {
         await consentAPI.create(appointmentId);
       }
-      
+
       await consentAPI.update(appointmentId, granted ? 'granted' : 'denied');
       await loadConsentStatus();
       setShowConsentModal(false);
@@ -642,16 +711,16 @@ const InterviewRoom: React.FC = () => {
 
     try {
       const stopPromise = new Promise<void>((resolve) => {
-         if (mediaRecorderRef.current) {
-            mediaRecorderRef.current.onstop = () => resolve();
-         } else {
-            resolve();
-         }
+        if (mediaRecorderRef.current) {
+          mediaRecorderRef.current.onstop = () => resolve();
+        } else {
+          resolve();
+        }
       });
-      
+
       mediaRecorderRef.current.stop();
       await stopPromise;
-      
+
       setIsRecording(false);
 
       const blob = new Blob(recordedChunksRef.current, { type: 'video/webm' });
@@ -681,6 +750,27 @@ const InterviewRoom: React.FC = () => {
       await interviewsAPI.startRealtime(appointmentId);
       setIsTranscribing(true);
 
+      // Request a DEDICATED audio stream for transcription
+      // This prevents WebRTC from locking out SpeechRecognition
+      console.log('Requesting dedicated transcription audio stream...');
+      try {
+        const transcriptionStream = await navigator.mediaDevices.getUserMedia({
+          audio: {
+            echoCancellation: false,
+            noiseSuppression: false,
+            autoGainControl: false,
+            channelCount: 1
+          }
+        });
+        transcriptionStreamRef.current = transcriptionStream;
+        console.log('✅ Dedicated transcription stream acquired');
+      } catch (err) {
+        console.error('Failed to get transcription stream:', err);
+        setError('Could not access microphone for transcription');
+        setIsTranscribing(false);
+        return;
+      }
+
       const SpeechRecognition = (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
       if (!SpeechRecognition) {
         console.error('Speech recognition not supported in this browser');
@@ -706,7 +796,7 @@ const InterviewRoom: React.FC = () => {
         if (chunk) {
           try {
             await interviewsAPI.addRealtimeChunk(appointmentId, chunk.text, chunk.speaker);
-            
+
             setRealtimeTranscript(prev => {
               const newLine = `[${chunk.speaker}]: ${chunk.text}`;
               return prev ? `${prev}\n${newLine}` : newLine;
@@ -719,7 +809,7 @@ const InterviewRoom: React.FC = () => {
         }
 
         isProcessingChunkRef.current = false;
-        
+
         // Process next chunk if available
         if (transcriptChunkQueueRef.current.length > 0) {
           setTimeout(processTranscriptQueue, 100);
@@ -735,7 +825,7 @@ const InterviewRoom: React.FC = () => {
           if (event.results[i].isFinal && transcript) {
             finalTranscript = transcript;
             const speaker = user?.role === 'doctor' ? 'Doctor' : 'Patient';
-            
+
             // Queue the chunk for processing
             transcriptChunkQueueRef.current.push({ text: transcript, speaker });
             processTranscriptQueue();
@@ -743,6 +833,9 @@ const InterviewRoom: React.FC = () => {
             interimTranscript += transcript;
           }
         }
+
+        // Update interim state for UI
+        setInterimTranscriptState(interimTranscript);
 
         const captionText = finalTranscript || interimTranscript;
         if (captionText) {
@@ -756,26 +849,26 @@ const InterviewRoom: React.FC = () => {
 
       recognition.onerror = (event: any) => {
         console.warn('Speech recognition error:', event.error);
-        
+
         // Handle different error types
         switch (event.error) {
           case 'no-speech':
             // User not speaking - this is normal, don't restart immediately
             console.log('No speech detected, waiting...');
             break;
-            
+
           case 'audio-capture':
             console.error('Microphone not available');
             setError('Microphone not available. Please check your microphone settings.');
             stopRealtimeTranscription();
             break;
-            
+
           case 'not-allowed':
             console.error('Microphone permission denied');
             setError('Microphone permission denied. Please allow microphone access.');
             stopRealtimeTranscription();
             break;
-            
+
           case 'network':
             // Network error - retry after delay
             console.log('Network error, will retry...');
@@ -793,7 +886,7 @@ const InterviewRoom: React.FC = () => {
               }
             }, 2000);
             break;
-            
+
           case 'aborted':
             // Recognition was aborted - restart if still transcribing
             if (isTranscribingRef.current) {
@@ -808,7 +901,7 @@ const InterviewRoom: React.FC = () => {
               }, 500);
             }
             break;
-            
+
           default:
             console.error('Unknown speech recognition error:', event.error);
         }
@@ -844,7 +937,7 @@ const InterviewRoom: React.FC = () => {
       // Poll for transcript updates from backend
       transcriptIntervalRef.current = setInterval(async () => {
         if (!isTranscribingRef.current) return;
-        
+
         try {
           const res = await interviewsAPI.getRealtimeTranscript(appointmentId);
           if (res.data.transcript) {
@@ -876,13 +969,13 @@ const InterviewRoom: React.FC = () => {
     try {
       console.log('Stopping transcription...');
       isTranscribingRef.current = false;
-      
+
       // Clear restart timeout
       if (recognitionRestartTimeoutRef.current) {
         clearTimeout(recognitionRestartTimeoutRef.current);
         recognitionRestartTimeoutRef.current = null;
       }
-      
+
       // Stop recognition
       if (recognitionRef.current) {
         try {
@@ -897,6 +990,13 @@ const InterviewRoom: React.FC = () => {
       if (transcriptIntervalRef.current) {
         clearInterval(transcriptIntervalRef.current);
         transcriptIntervalRef.current = null;
+      }
+
+      // Stop dedicated transcription stream
+      if (transcriptionStreamRef.current) {
+        transcriptionStreamRef.current.getTracks().forEach(track => track.stop());
+        transcriptionStreamRef.current = null;
+        console.log('✅ Transcription stream released');
       }
 
       // Process any remaining chunks in queue
@@ -918,13 +1018,84 @@ const InterviewRoom: React.FC = () => {
       // Fetch final transcript
       const res = await interviewsAPI.getRealtimeTranscript(appointmentId);
       setRealtimeTranscript(res.data.transcript || '');
-      
+
       console.log('✅ Transcription stopped successfully');
     } catch (err) {
       console.error('Failed to stop transcription:', err);
       setIsTranscribing(false);
     }
   }, [appointmentId]);
+
+  // Auto-start transcription when consent is granted
+  useEffect(() => {
+    if (consent?.status === 'granted' && !isTranscribing && !isTranscribingRef.current) {
+      console.log('Consent granted, auto-starting transcription...');
+      startRealtimeTranscription();
+    }
+  }, [consent, isTranscribing, startRealtimeTranscription]);
+
+  const lastResultTimeRef = useRef<number>(Date.now());
+
+  // Update last result time on success
+  useEffect(() => {
+    if (realtimeTranscript || interimTranscriptState) {
+      lastResultTimeRef.current = Date.now();
+    }
+  }, [realtimeTranscript, interimTranscriptState]);
+
+  // Watchdog: Restart recognition if "stuck" (no results for >5s while connected)
+  useEffect(() => {
+    if (!isTranscribing || callStatus !== 'connected') return;
+
+    const watchdog = setInterval(() => {
+      const timeSinceLastResult = Date.now() - lastResultTimeRef.current;
+
+      // If no speech detected for 5 seconds, it might be dead/locked.
+      // We restart to be safe (unless user is just silent, but restart is quick/silent)
+      if (timeSinceLastResult > 5000) {
+        console.log('🐶 Watchdog: No speech detected for 5s, restarting recognition to clear audio locks...');
+
+        if (recognitionRef.current) {
+          try {
+            recognitionRef.current.abort();
+          } catch (e) {
+            console.warn('Watchdog abort error:', e);
+          }
+        }
+        // Small delay before start to prevent rapid-fire loops
+        setTimeout(() => startRealtimeTranscription(), 500);
+
+        // Reset timer to prevent double-firing
+        lastResultTimeRef.current = Date.now();
+      }
+    }, 2000);
+
+    return () => clearInterval(watchdog);
+  }, [isTranscribing, callStatus, startRealtimeTranscription]);
+
+  // Restart transcription when call connects to ensure audio focus
+  useEffect(() => {
+    if (callStatus === 'connected' && consent?.status === 'granted') {
+      console.log('Call connected, restarting transcription to ensure audio focus...');
+
+      // Reset watchdog timer
+      lastResultTimeRef.current = Date.now();
+
+      // Small delay to let WebRTC audio settle
+      const timer = setTimeout(() => {
+        if (recognitionRef.current) {
+          try {
+            recognitionRef.current.abort();
+          } catch (e) {
+            console.warn('Error aborting for restart:', e);
+          }
+        }
+        startRealtimeTranscription();
+      }, 3000);
+
+      return () => clearTimeout(timer);
+    }
+  }, [callStatus, consent]);
 
   const generateSummary = async () => {
     if (!appointmentId) return;
@@ -937,11 +1108,11 @@ const InterviewRoom: React.FC = () => {
 
     setIsGeneratingSummary(true);
     setError(''); // Clear any previous errors
-    
+
     try {
       console.log('Generating summary...');
       await interviewsAPI.generateSummary(appointmentId);
-      
+
       const res = await interviewsAPI.getSummary(appointmentId);
       if (res.data && (res.data.summary || res.data.key_points)) {
         setSummary(res.data);
@@ -982,7 +1153,7 @@ const InterviewRoom: React.FC = () => {
 
   const cleanup = () => {
     console.log('Cleaning up resources...');
-    
+
     // Stop local media
     if (localStreamRef.current) {
       localStreamRef.current.getTracks().forEach((track) => track.stop());
@@ -991,19 +1162,19 @@ const InterviewRoom: React.FC = () => {
     if (localStream) {
       localStream.getTracks().forEach((track) => track.stop());
     }
-    
+
     // Close WebSocket
     if (wsRef.current) {
       wsRef.current.close();
       wsRef.current = null;
     }
-    
+
     // Close peer connection
     if (pcRef.current) {
       pcRef.current.close();
       pcRef.current = null;
     }
-    
+
     // Stop speech recognition
     if (recognitionRef.current) {
       try {
@@ -1013,27 +1184,27 @@ const InterviewRoom: React.FC = () => {
       }
       recognitionRef.current = null;
     }
-    
+
     // Clear all intervals and timeouts
     if (transcriptIntervalRef.current) {
       clearInterval(transcriptIntervalRef.current);
       transcriptIntervalRef.current = null;
     }
-    
+
     if (callTimerRef.current) {
       clearInterval(callTimerRef.current);
       callTimerRef.current = null;
     }
-    
+
     if (recognitionRestartTimeoutRef.current) {
       clearTimeout(recognitionRestartTimeoutRef.current);
       recognitionRestartTimeoutRef.current = null;
     }
-    
+
     // Clear transcript queue
     transcriptChunkQueueRef.current = [];
     isProcessingChunkRef.current = false;
-    
+
     console.log('✅ Cleanup complete');
   };
 
@@ -1077,29 +1248,29 @@ const InterviewRoom: React.FC = () => {
       {/* Transcript Panel Overlay */}
       {(showTranscriptPanel || isTranscribing) && (
         <div className="fixed left-6 top-24 bottom-24 w-80 bg-white/95 backdrop-blur-md shadow-2xl rounded-2xl overflow-hidden flex flex-col z-50 transition-all duration-300 border border-white/20">
-            <div className="p-4 bg-gray-50/90 border-b flex justify-between items-center">
-                <div className="flex items-center gap-2">
-                    <FileText className="h-5 w-5 text-indigo-600" />
-                    <h3 className="font-semibold text-gray-800">Live Transcript</h3>
-                </div>
-                {isTranscribing && (
-                    <div className="flex items-center gap-1.5 px-2 py-1 bg-red-50 text-red-600 rounded-full text-xs font-medium animate-pulse">
-                        <span className="w-1.5 h-1.5 rounded-full bg-red-600"></span>
-                        LIVE
-                    </div>
-                )}
+          <div className="p-4 bg-gray-50/90 border-b flex justify-between items-center">
+            <div className="flex items-center gap-2">
+              <FileText className="h-5 w-5 text-indigo-600" />
+              <h3 className="font-semibold text-gray-800">Live Transcript</h3>
             </div>
-            <div className="flex-1 overflow-y-auto p-4 space-y-4 font-mono text-sm bg-gray-50/50">
-               {realtimeTranscript ? (
-                 <div className="whitespace-pre-wrap text-gray-700 leading-relaxed">
-                   {realtimeTranscript}
-                 </div>
-               ) : (
-                 <div className="text-gray-400 text-center italic mt-10">
-                   Waiting for speech...
-                 </div>
-               )}
-            </div>
+            {isTranscribing && (
+              <div className="flex items-center gap-1.5 px-2 py-1 bg-red-50 text-red-600 rounded-full text-xs font-medium animate-pulse">
+                <span className="w-1.5 h-1.5 rounded-full bg-red-600"></span>
+                LIVE
+              </div>
+            )}
+          </div>
+          <div className="flex-1 overflow-y-auto p-4 space-y-4 font-mono text-sm bg-gray-50/50">
+            {realtimeTranscript ? (
+              <div className="whitespace-pre-wrap text-gray-700 leading-relaxed">
+                {realtimeTranscript}
+              </div>
+            ) : (
+              <div className="text-gray-400 text-center italic mt-10">
+                Waiting for speech...
+              </div>
+            )}
+          </div>
         </div>
       )}
 
@@ -1239,11 +1410,10 @@ const InterviewRoom: React.FC = () => {
               {/* Basic Controls */}
               <button
                 onClick={toggleAudio}
-                className={`p-4 rounded-2xl transition-all ${
-                  isAudioOn 
-                    ? 'bg-slate-700 hover:bg-slate-600 text-white' 
-                    : 'bg-red-500 hover:bg-red-600 text-white'
-                }`}
+                className={`p-4 rounded-2xl transition-all ${isAudioOn
+                  ? 'bg-slate-700 hover:bg-slate-600 text-white'
+                  : 'bg-red-500 hover:bg-red-600 text-white'
+                  }`}
                 title={isAudioOn ? 'Mute' : 'Unmute'}
               >
                 {isAudioOn ? <Mic className="w-6 h-6" /> : <MicOff className="w-6 h-6" />}
@@ -1251,11 +1421,10 @@ const InterviewRoom: React.FC = () => {
 
               <button
                 onClick={toggleVideo}
-                className={`p-4 rounded-2xl transition-all ${
-                  isVideoOn 
-                    ? 'bg-slate-700 hover:bg-slate-600 text-white' 
-                    : 'bg-red-500 hover:bg-red-600 text-white'
-                }`}
+                className={`p-4 rounded-2xl transition-all ${isVideoOn
+                  ? 'bg-slate-700 hover:bg-slate-600 text-white'
+                  : 'bg-red-500 hover:bg-red-600 text-white'
+                  }`}
                 title={isVideoOn ? 'Turn off camera' : 'Turn on camera'}
               >
                 {isVideoOn ? <Video className="w-6 h-6" /> : <VideoOff className="w-6 h-6" />}
@@ -1299,11 +1468,10 @@ const InterviewRoom: React.FC = () => {
               {consent?.status === 'granted' && (
                 <button
                   onClick={isTranscribing ? stopRealtimeTranscription : startRealtimeTranscription}
-                  className={`px-5 py-4 rounded-2xl flex items-center space-x-2 transition-all ${
-                    isTranscribing 
-                      ? 'bg-purple-500 hover:bg-purple-600' 
-                      : 'bg-slate-700 hover:bg-slate-600'
-                  } text-white`}
+                  className={`px-5 py-4 rounded-2xl flex items-center space-x-2 transition-all ${isTranscribing
+                    ? 'bg-purple-500 hover:bg-purple-600'
+                    : 'bg-slate-700 hover:bg-slate-600'
+                    } text-white`}
                   title={isTranscribing ? 'Stop transcription' : 'Start transcription'}
                 >
                   <MessageSquare className="w-5 h-5" />
@@ -1315,9 +1483,8 @@ const InterviewRoom: React.FC = () => {
               {isTranscribing && (
                 <button
                   onClick={() => setShowCaptions(!showCaptions)}
-                  className={`p-4 rounded-2xl transition-all ${
-                    showCaptions ? 'bg-blue-500 text-white' : 'bg-slate-700 text-gray-400'
-                  }`}
+                  className={`p-4 rounded-2xl transition-all ${showCaptions ? 'bg-blue-500 text-white' : 'bg-slate-700 text-gray-400'
+                    }`}
                   title={showCaptions ? 'Hide captions' : 'Show captions'}
                 >
                   {showCaptions ? <Volume2 className="w-5 h-5" /> : <VolumeX className="w-5 h-5" />}
@@ -1327,35 +1494,42 @@ const InterviewRoom: React.FC = () => {
               {/* Transcript Panel Toggle */}
               {realtimeTranscript && (
                 <button
-                  onClick={() => setShowTranscriptPanel(!showTranscriptPanel)}
-                  className={`p-4 rounded-2xl transition-all ${
-                    showTranscriptPanel ? 'bg-blue-500 text-white' : 'bg-slate-700 text-white hover:bg-slate-600'
-                  }`}
+                  onClick={() => {
+                    setShowTranscriptPanel(!showTranscriptPanel);
+                    if (!showTranscriptPanel) setShowChatPanel(false);
+                  }}
+                  className={`p-4 rounded-2xl transition-all ${showTranscriptPanel ? 'bg-blue-500 text-white' : 'bg-slate-700 text-white hover:bg-slate-600'
+                    }`}
                   title="Toggle transcript panel"
                 >
                   <FileText className="w-5 h-5" />
                 </button>
               )}
 
-              {/* Summary - Doctor only */}
-              {user?.role === 'doctor' && realtimeTranscript && (
-                <button
-                  onClick={generateSummary}
-                  disabled={isGeneratingSummary}
-                  className={`px-5 py-4 rounded-2xl flex items-center space-x-2 transition-all ${
-                    isGeneratingSummary 
-                      ? 'bg-slate-600 cursor-wait' 
-                      : 'bg-gradient-to-r from-emerald-500 to-teal-500 hover:from-emerald-600 hover:to-teal-600'
-                  } text-white`}
-                >
-                  {isGeneratingSummary ? (
-                    <RefreshCw className="w-5 h-5 animate-spin" />
-                  ) : (
-                    <Brain className="w-5 h-5" />
-                  )}
-                  <span className="hidden sm:inline font-medium">{isGeneratingSummary ? 'Processing...' : 'Summary'}</span>
-                </button>
-              )}
+              {/* Chat Toggle */}
+              <button
+                onClick={() => {
+                  setShowChatPanel(!showChatPanel);
+                  if (!showChatPanel) {
+                    setShowTranscriptPanel(false);
+                    setShowSummaryPanel(false);
+                  }
+                }}
+                className={`p-4 rounded-2xl transition-all relative ${showChatPanel ? 'bg-blue-500 text-white' : 'bg-slate-700 text-white hover:bg-slate-600'
+                  }`}
+                title="Toggle chat"
+              >
+                <MessageSquare className="w-5 h-5" />
+                {unreadCount > 0 && !showChatPanel && (
+                  <span className="absolute top-0 right-0 -mt-1 -mr-1 w-5 h-5 bg-red-500 text-white text-xs font-bold rounded-full flex items-center justify-center border-2 border-slate-800">
+                    {unreadCount}
+                  </span>
+                )}
+              </button>
+
+              {/* Summary button removed as per user request (history only) */}
+
+              <div className="w-px h-10 bg-slate-700 mx-2"></div>
 
               <div className="w-px h-10 bg-slate-700 mx-2"></div>
 
@@ -1371,8 +1545,8 @@ const InterviewRoom: React.FC = () => {
           </div>
         </div>
 
-        {/* Side Panel - Transcript & Summary */}
-        {(showTranscriptPanel || showSummaryPanel) && (
+        {/* Side Panel - Transcript & Summary & Chat */}
+        {(showTranscriptPanel || showSummaryPanel || showChatPanel) && (
           <div className="w-full lg:w-96 flex flex-col gap-4 max-h-[600px] lg:max-h-none overflow-hidden">
             {/* Transcript Panel */}
             {showTranscriptPanel && realtimeTranscript && (
@@ -1396,13 +1570,18 @@ const InterviewRoom: React.FC = () => {
                 <div className="flex-1 overflow-y-auto p-4">
                   <pre className="text-gray-300 text-sm whitespace-pre-wrap font-sans leading-relaxed">
                     {realtimeTranscript}
+                    {interimTranscriptState && (
+                      <span className="text-gray-500 italic animate-pulse">
+                        {'\n'}[...]: {interimTranscriptState}
+                      </span>
+                    )}
                   </pre>
                 </div>
               </div>
             )}
 
             {/* Summary Panel */}
-            {showSummaryPanel && summary && (
+            {showSummaryPanel && summary && !showChatPanel && (
               <div className="bg-gradient-to-br from-slate-800/80 to-emerald-900/30 backdrop-blur-xl rounded-2xl border border-emerald-500/30 flex flex-col overflow-hidden">
                 <div className="p-4 border-b border-slate-700/50 flex items-center justify-between">
                   <div className="flex items-center space-x-2">
@@ -1437,6 +1616,83 @@ const InterviewRoom: React.FC = () => {
                 </div>
               </div>
             )}
+
+            {/* Chat Panel */}
+            {showChatPanel && (
+              <div className="bg-slate-800/90 backdrop-blur-xl rounded-2xl border border-slate-700/50 flex flex-col overflow-hidden flex-1 h-full min-h-[400px]">
+                <div className="p-4 border-b border-slate-700/50 flex items-center justify-between bg-slate-800/50">
+                  <div className="flex items-center space-x-2">
+                    <MessageSquare className="w-5 h-5 text-blue-400" />
+                    <span className="text-white font-semibold">Chat</span>
+                  </div>
+                  <button
+                    onClick={() => setShowChatPanel(false)}
+                    className="p-2 hover:bg-slate-700 rounded-lg transition"
+                  >
+                    <X className="w-4 h-4 text-gray-400" />
+                  </button>
+                </div>
+
+                {/* Messages List */}
+                <div className="flex-1 overflow-y-auto p-4 space-y-4">
+                  {chatMessages.length === 0 ? (
+                    <div className="text-center text-gray-500 mt-10">
+                      <p className="text-sm">No messages yet</p>
+                      <p className="text-xs mt-1">Send a message to start chatting</p>
+                    </div>
+                  ) : (
+                    chatMessages.map((msg, idx) => (
+                      <div key={idx} className={`flex flex-col ${msg.isMe ? 'items-end' : 'items-start'}`}>
+                        <div className={`max-w-[85%] rounded-2xl px-4 py-2.5 text-sm ${msg.isMe
+                          ? 'bg-blue-600 text-white rounded-br-none'
+                          : 'bg-slate-700 text-gray-200 rounded-bl-none'
+                          }`}>
+                          {msg.text.split(/(https?:\/\/[^\s]+)/g).map((part, i) => (
+                            part.match(/^https?:\/\//) ? (
+                              <a
+                                key={i}
+                                href={part}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="underline break-all hover:text-blue-200"
+                              >
+                                {part}
+                              </a>
+                            ) : (
+                              <span key={i} className="break-words">{part}</span>
+                            )
+                          ))}
+                        </div>
+                        <span className="text-[10px] text-gray-500 mt-1 px-1">
+                          {msg.isMe ? 'You' : msg.sender} • {msg.time}
+                        </span>
+                      </div>
+                    ))
+                  )}
+                  <div ref={chatBottomRef} />
+                </div>
+
+                {/* Input Area */}
+                <form onSubmit={sendChatMessage} className="p-3 border-t border-slate-700/50 bg-slate-800/50">
+                  <div className="relative flex items-center gap-2">
+                    <input
+                      type="text"
+                      value={newMessage}
+                      onChange={(e) => setNewMessage(e.target.value)}
+                      placeholder="Type a message..."
+                      className="flex-1 bg-slate-900 border border-slate-700 rounded-xl px-4 py-2.5 text-white placeholder-gray-500 focus:outline-none focus:border-blue-500 focus:ring-1 focus:ring-blue-500 transition"
+                    />
+                    <button
+                      type="submit"
+                      disabled={!newMessage.trim()}
+                      className="p-2.5 bg-blue-600 hover:bg-blue-700 disabled:opacity-50 disabled:cursor-not-allowed rounded-xl text-white transition-colors"
+                    >
+                      <Send className="w-5 h-5" />
+                    </button>
+                  </div>
+                </form>
+              </div>
+            )}
           </div>
         )}
       </main>
@@ -1457,7 +1713,7 @@ const InterviewRoom: React.FC = () => {
 
             <div className="bg-slate-700/50 rounded-xl p-4 mb-6">
               <p className="text-gray-300 text-sm">
-                By granting consent, you agree that this video consultation may be recorded and transcribed 
+                By granting consent, you agree that this video consultation may be recorded and transcribed
                 for medical record keeping purposes. You can revoke this consent at any time.
               </p>
             </div>
@@ -1481,6 +1737,12 @@ const InterviewRoom: React.FC = () => {
           </div>
         </div>
       )}
+      {/* Debug Overlay */}
+      <div className="fixed bottom-2 right-2 p-2 bg-black/80 text-xs text-white rounded pointer-events-none opacity-50 z-50 font-mono">
+        <div>Recog: {isTranscribing ? 'ON' : 'OFF'}</div>
+        <div>Last Err: {recognitionRef.current ? 'None' : 'Null'}</div>
+        <div>Chunks: {transcriptChunkQueueRef.current.length}</div>
+      </div>
     </div>
   );
 };

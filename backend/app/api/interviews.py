@@ -1,11 +1,14 @@
 from datetime import datetime
 from typing import List, Optional
-from fastapi import APIRouter, Depends, HTTPException, status, Request, UploadFile, File, Body
+from fastapi import APIRouter, Depends, HTTPException, status, Request, UploadFile, File, Body, WebSocket, WebSocketDisconnect
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
 from pydantic import BaseModel
+import asyncio
+import json
+import logging
 
-from app.core import get_session, get_current_user
+from app.core import get_session, get_current_user, get_settings
 from app.models import (
     User, UserRole,
     Appointment, AppointmentStatus,
@@ -18,6 +21,9 @@ from app.services import (
     get_storage_provider, generate_storage_key,
     get_transcription_service
 )
+from app.services.google_transcription import get_google_transcription_service
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/interviews", tags=["Interviews"])
 
@@ -425,15 +431,45 @@ async def add_transcript_chunk(
     transcription_service = get_transcription_service()
     
     # Determine speaker based on role
+    # Determine speaker based on role
     speaker = chunk_data.speaker
     if not speaker:
         speaker = "Doctor" if current_user.role == UserRole.DOCTOR else "Patient"
     
+    # 1. Update in-memory service (optional but good for consistency if used elsewhere)
     transcription_service.add_realtime_chunk(appointment_id, chunk_data.text, speaker)
+    
+    # 2. Persist to Database knowing that transcription_service formats it too, 
+    # but we will manually format here to ensure DB has it immediately.
+    # Format: [HH:MM:SS] Speaker: Text
+    timestamp = datetime.utcnow().strftime("%H:%M:%S")
+    new_line = f"[{timestamp}] {speaker}: {chunk_data.text}\n"
+    
+    # Get interview to update
+    result = await session.execute(
+        select(Interview).where(Interview.appointment_id == appointment_id)
+    )
+    interview = result.scalar_one_or_none()
+    
+    if not interview:
+        # Create interview if it doesn't exist (it should, but safety first)
+        interview = Interview(
+            appointment_id=appointment_id,
+            started_at=datetime.utcnow(),
+            transcript_text=""
+        )
+        session.add(interview)
+    
+    # Append to transcript_text
+    current_text = interview.transcript_text or ""
+    interview.transcript_text = current_text + new_line
+    
+    await session.commit()
+    await session.refresh(interview)
     
     return {
         "status": "added",
-        "current_transcript": transcription_service.get_realtime_transcript(appointment_id)
+        "current_transcript": interview.transcript_text
     }
 
 
@@ -443,12 +479,25 @@ async def get_realtime_transcript(
     session: AsyncSession = Depends(get_session),
     current_user: User = Depends(get_current_user)
 ):
-    """Get the current real-time transcript."""
-    transcription_service = get_transcription_service()
+    """Get the current real-time transcript from Database."""
+    # We prefer DB over in-memory service to handle server restarts
+    result = await session.execute(
+        select(Interview).where(Interview.appointment_id == appointment_id)
+    )
+    interview = result.scalar_one_or_none()
+    
+    transcript = ""
+    if interview and interview.transcript_text:
+        transcript = interview.transcript_text
+        
+        # Sync with in-memory service if needed (optional)
+        # transcription_service = get_transcription_service()
+        # if not transcription_service.get_realtime_transcript(appointment_id):
+        #    ... (sync logic if complex state existed, but for strings DB is truth)
     
     return {
         "appointment_id": appointment_id,
-        "transcript": transcription_service.get_realtime_transcript(appointment_id)
+        "transcript": transcript
     }
 
 
@@ -601,3 +650,113 @@ def _interview_to_read(interview: Interview) -> InterviewRead:
         ended_at=interview.ended_at,
         created_at=interview.created_at
     )
+
+
+@router.websocket("/{appointment_id}/realtime/audio")
+async def websocket_realtime_transcription(
+    websocket: WebSocket,
+    appointment_id: str
+):
+    """
+    WebSocket endpoint for real-time audio streaming and transcription using Google Cloud.
+    
+    Client sends: Binary audio chunks (WebM Opus format, 48kHz)
+    Server sends: JSON messages with transcription results
+    """
+    await websocket.accept()
+    logger.info(f"WebSocket connected for appointment: {appointment_id}")
+    
+    # Audio queue for streaming to Google Cloud
+    audio_queue: asyncio.Queue = asyncio.Queue()
+    
+    try:
+        # Get Google transcription service
+        settings = get_settings()
+        google_service = get_google_transcription_service(
+            credentials_path=settings.google_application_credentials or None,
+            model=settings.google_speech_model,
+            language=settings.google_speech_language
+        )
+        
+        # Generator to feed audio chunks to Google
+        async def audio_generator():
+            while True:
+                chunk = await audio_queue.get()
+                if chunk is None:  # Stop signal
+                    break
+                yield chunk
+        
+        # Task to receive audio from client
+        async def receive_audio():
+            try:
+                while True:
+                    data = await websocket.receive_bytes()
+                    await audio_queue.put(data)
+            except WebSocketDisconnect:
+                logger.info("Client disconnected")
+                await audio_queue.put(None)  # Signal end
+            except Exception as e:
+                logger.error(f"Error receiving audio: {e}")
+                await audio_queue.put(None)
+        
+        # Task to process transcription
+        async def process_transcription():
+            try:
+                async for result in google_service.transcribe_stream(audio_generator()):
+                    # Send transcription results back to client
+                    await websocket.send_json({
+                        "type": "transcription",
+                        "transcript": result["transcript"],
+                        "is_final": result["is_final"],
+                        "confidence": result["confidence"]
+                    })
+                    
+                    # If final result, save to database
+                    if result["is_final"]:
+                        # Get DB session (simplified - in production, properly manage sessions)
+                        from app.core.database import async_session
+                        async with async_session() as session:
+                            result_db = await session.execute(
+                                select(Interview).where(Interview.appointment_id == appointment_id)
+                            )
+                            interview = result_db.scalar_one_or_none()
+                            
+                            if interview:
+                                # Append to existing transcript
+                                current_text = interview.transcript_text or ""
+                                timestamp = datetime.utcnow().strftime("%H:%M:%S")
+                                new_line = f"[{timestamp}]: {result['transcript']}\n"
+                                interview.transcript_text = current_text + new_line
+                                await session.commit()
+            
+            except Exception as e:
+                logger.error(f"Error in transcription processing: {e}")
+                await websocket.send_json({
+                    "type": "error",
+                    "message": str(e)
+                })
+        
+        # Run both tasks concurrently
+        receive_task = asyncio.create_task(receive_audio())
+        process_task = asyncio.create_task(process_transcription())
+        
+        # Wait for both to complete
+        await asyncio.gather(receive_task, process_task)
+    
+    except Exception as e:
+        logger.error(f"WebSocket error: {e}")
+        try:
+            await websocket.send_json({
+                "type": "error",
+                "message": "Transcription service error"
+            })
+        except:
+            pass
+    
+    finally:
+        try:
+            await websocket.close()
+        except:
+            pass
+        logger.info(f"WebSocket closed for appointment: {appointment_id}")
+

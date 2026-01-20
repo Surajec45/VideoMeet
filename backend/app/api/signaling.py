@@ -54,16 +54,24 @@ class ConnectionManager:
             return info
         return None
     
-    async def broadcast_to_room(self, room_id: str, message: dict, exclude: WebSocket = None):
+    async def broadcast_to_room(self, room_id: str, message: dict, exclude: WebSocket = None, exclude_user_id: str = None):
         if room_id in self.rooms:
             # Create a copy to avoid 'Set changed size during iteration' error
             connections = list(self.rooms[room_id])
             for connection in connections:
-                if connection != exclude:
-                    try:
-                        await connection.send_json(message)
-                    except Exception:
-                        pass
+                # Skip excluded websocket
+                if connection == exclude:
+                    continue
+                
+                # Skip excluded user_id
+                if exclude_user_id and connection in self.connections:
+                    if self.connections[connection].get("user_id") == exclude_user_id:
+                        continue
+                        
+                try:
+                    await connection.send_json(message)
+                except Exception:
+                    pass
     
     async def send_to_user(self, room_id: str, target_user_id: str, message: dict):
         if room_id in self.rooms:
@@ -184,12 +192,16 @@ async def websocket_signaling(
             
             elif message_type == "chat":
                 # In-call chat message
-                await manager.broadcast_to_room(room_id, {
-                    "type": "chat",
-                    "message": data.get("message"),
-                    "from_id": user_id,
-                    "from_role": user_role
-                })
+                await manager.broadcast_to_room(
+                    room_id, 
+                    {
+                        "type": "chat",
+                        "message": data.get("message"),
+                        "from_id": user_id,
+                        "from_role": user_role
+                    }, 
+                    exclude_user_id=user_id
+                )
             
             elif message_type == "ping":
                 await websocket.send_json({"type": "pong"})

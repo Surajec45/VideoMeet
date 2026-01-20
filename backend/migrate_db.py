@@ -15,7 +15,10 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import create_async_engine
 
 
-DATABASE_URL = "postgresql+asyncpg://ombiradar@localhost:5432/care_platform"
+from app.core.config import get_settings
+
+settings = get_settings()
+DATABASE_URL = settings.database_url
 
 
 async def migrate():
@@ -54,13 +57,43 @@ async def migrate():
         
         # Update existing appointments with meeting numbers
         try:
-            await conn.execute(text("""
-                UPDATE appointments 
-                SET meeting_number = CONCAT('CARE-', EXTRACT(YEAR FROM created_at)::TEXT, '-', 
-                    UPPER(SUBSTRING(MD5(RANDOM()::TEXT) FROM 1 FOR 6)))
-                WHERE meeting_number IS NULL;
-            """))
-            print("✅ Updated existing appointments with meeting numbers")
+            # Fetch appointments needing update
+            result = await conn.execute(text("SELECT id, created_at FROM appointments WHERE meeting_number IS NULL"))
+            appointments = result.fetchall()
+            
+            import random
+            import hashlib
+            from datetime import datetime
+            
+            count = 0
+            for appt in appointments:
+                appt_id = appt.id
+                # Handle created_at being string or datetime
+                created_at = appt.created_at
+                if isinstance(created_at, str):
+                    try:
+                        dt = datetime.fromisoformat(created_at)
+                    except:
+                        dt = datetime.now()
+                elif hasattr(created_at, 'year'):
+                    dt = created_at
+                else:
+                    dt = datetime.now()
+                
+                year = dt.year
+                rand_str = hashlib.md5(str(random.random()).encode()).hexdigest()[:6].upper()
+                meeting_number = f"CARE-{year}-{rand_str}"
+                
+                await conn.execute(text(
+                    "UPDATE appointments SET meeting_number = :mn WHERE id = :id"
+                ), {"mn": meeting_number, "id": appt_id})
+                count += 1
+                
+            if count > 0:
+                print(f"✅ Updated {count} existing appointments with meeting numbers")
+            else:
+                print("No appointments needed update")
+                
         except Exception as e:
             print(f"Note: updating meeting numbers - {e}")
     

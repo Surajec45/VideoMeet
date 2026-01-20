@@ -17,10 +17,29 @@ from app.services.notification import NotificationService
 router = APIRouter(prefix="/appointments", tags=["Appointments"])
 
 
+from fastapi import BackgroundTasks
+from app.core.database import async_session
+
+async def send_appointment_notification_task(appointment_id: str, patient_id: str, doctor_id: str):
+    """Background task to send appointment notifications."""
+    async with async_session() as session:
+        try:
+            # Re-fetch objects to ensure they are attached to this session
+            appointment = await session.get(Appointment, appointment_id)
+            patient = await session.get(User, patient_id)
+            doctor = await session.get(User, doctor_id)
+            
+            if appointment and patient and doctor:
+                notif_service = NotificationService(session)
+                await notif_service.notify_appointment_confirmation(appointment, patient, doctor)
+        except Exception as e:
+            print(f"Failed to send background notifications: {e}")
+
 @router.post("/", response_model=AppointmentRead, status_code=status.HTTP_201_CREATED)
 async def create_appointment(
     request: Request,
     appointment_data: AppointmentCreate,
+    background_tasks: BackgroundTasks,
     session: AsyncSession = Depends(get_session),
     current_user: User = Depends(get_current_user)
 ):
@@ -55,13 +74,13 @@ async def create_appointment(
     await session.commit()
     await session.refresh(appointment)
     
-    # Send Notification
-    try:
-        notif_service = NotificationService(session)
-        await notif_service.notify_appointment_confirmation(appointment, current_user, doctor)
-    except Exception as e:
-        # Don't fail the appointment creation if notification fails
-        print(f"Failed to send notifications: {e}")
+    # Send Notification in Background
+    background_tasks.add_task(
+        send_appointment_notification_task, 
+        appointment.id, 
+        current_user.id, 
+        doctor.id
+    )
 
     # Log the creation
     audit_service = get_audit_service(session)

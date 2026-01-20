@@ -10,8 +10,9 @@ engine = create_async_engine(
     echo=False,
     future=True,
     pool_pre_ping=True,
-    pool_size=5,
-    max_overflow=10
+    # pool_size and max_overflow are not valid for SQLite's NullPool
+    # pool_size=5,
+    # max_overflow=10
 )
 
 async_session = sessionmaker(

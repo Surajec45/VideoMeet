@@ -3,21 +3,46 @@ from typing import List
 from sqlmodel import select, Session
 from app.models import Appointment, Notification, NotificationType, User, AppointmentStatus
 
+from fastapi_mail import FastMail, MessageSchema, ConnectionConfig, MessageType
+from app.core.config import get_settings
+
+settings = get_settings()
+
 class NotificationService:
     def __init__(self, session: Session):
         self.session = session
+        print(f"[Debug] Email Settings: User={settings.mail_username}, Server={settings.mail_server}")
+        self.conf = ConnectionConfig(
+            MAIL_USERNAME=settings.mail_username,
+            MAIL_PASSWORD=settings.mail_password,
+            MAIL_FROM=settings.mail_from,
+            MAIL_PORT=settings.mail_port,
+            MAIL_SERVER=settings.mail_server,
+            MAIL_STARTTLS=settings.mail_starttls,
+            MAIL_SSL_TLS=settings.mail_ssl_tls,
+            USE_CREDENTIALS=True,
+            VALIDATE_CERTS=True
+        )
 
     async def send_email(self, to_email: str, subject: str, content: str):
         """
-        Mock email sending service.
-        In a real app, this would use SMTP or an API like SendGrid/SES.
+        Send email using Gmail SMTP via fastapi-mail.
         """
-        print(f"[{datetime.utcnow()}] MOCK EMAIL SERVICE")
-        print(f"To: {to_email}")
-        print(f"Subject: {subject}")
-        print(f"Content: {content}")
-        print("-" * 50)
-        return True
+        message = MessageSchema(
+            subject=subject,
+            recipients=[to_email],
+            body=content,
+            subtype=MessageType.html
+        )
+
+        fm = FastMail(self.conf)
+        try:
+            await fm.send_message(message)
+            print(f"✅ Email sent to {to_email}")
+            return True
+        except Exception as e:
+            print(f"❌ Failed to send email to {to_email}: {e}")
+            return False
 
     async def notify_appointment_confirmation(self, appointment: Appointment, patient: User, doctor: User):
         """Send confirmation email to patient and doctor."""
@@ -78,22 +103,36 @@ class NotificationService:
                 continue
 
             # Send Reminder
-            # Need to fetch users (lazy loading might need explicit join or separate fetch depending on async config)
-            # Fetching manually to be safe with async
+            # Fetch patient and doctor
             patient = await self.session.get(User, appointment.patient_id)
+            doctor = await self.session.get(User, appointment.doctor_id)
             
+            # Notify Patient
             if patient:
-                msg = f"Reminder: You have an appointment tomorrow at {appointment.scheduled_time}."
-                await self.send_email(patient.email, "Appointment Reminder", msg)
+                msg_patient = f"Reminder: You have an appointment tomorrow at {appointment.scheduled_time} with Dr. {doctor.full_name if doctor else 'Unknown'}."
+                await self.send_email(patient.email, "Appointment Reminder", msg_patient)
                 
-                notif = Notification(
+                notif_patient = Notification(
                     user_id=patient.id,
                     appointment_id=appointment.id,
                     type=NotificationType.APPOINTMENT_REMINDER,
-                    message=msg
+                    message=msg_patient
                 )
-                self.session.add(notif)
+                self.session.add(notif_patient)
                 count += 1
+
+            # Notify Doctor
+            if doctor:
+                msg_doctor = f"Reminder: You have an appointment tomorrow at {appointment.scheduled_time} with {patient.full_name if patient else 'Unknown'}."
+                await self.send_email(doctor.email, "Appointment Reminder", msg_doctor)
+                
+                notif_doctor = Notification(
+                    user_id=doctor.id,
+                    appointment_id=appointment.id,
+                    type=NotificationType.APPOINTMENT_REMINDER,
+                    message=msg_doctor
+                )
+                self.session.add(notif_doctor)
         
         await self.session.commit()
         return count
